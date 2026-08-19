@@ -27,7 +27,10 @@ CACHE_MAX_AGE_SECONDS = 24 * 60 * 60  # the baseline curve barely moves day to d
 
 INTRADAY_LOOKBACK_DAYS = 10
 FETCH_BUFFER_DAYS = 5  # pull a few extra calendar days to comfortably cover 10 TRADING days
-MAX_WORKERS = 8
+# This build is I/O-bound (waiting on network responses, not CPU), so a
+# higher worker count speeds it up meaningfully even on Streamlit Cloud's
+# limited-CPU free tier -- the bottleneck is network round-trips, not compute.
+MAX_WORKERS = 20
 MIN_BUCKETS_FOR_USABLE_BASELINE = 20  # below this, treat as "too sparse" (e.g. a recent listing)
 
 
