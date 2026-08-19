@@ -17,9 +17,12 @@ import os
 import json
 import time
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from upstox_downloads import download_v3_intraday_candles
+
+IST = ZoneInfo("Asia/Kolkata")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_FILE = os.path.join(BASE_DIR, "cash_rvol_baseline.json")
@@ -27,23 +30,29 @@ CACHE_MAX_AGE_SECONDS = 24 * 60 * 60  # the baseline curve barely moves day to d
 
 INTRADAY_LOOKBACK_DAYS = 10
 FETCH_BUFFER_DAYS = 5  # pull a few extra calendar days to comfortably cover 10 TRADING days
-# This build is I/O-bound (waiting on network responses, not CPU), so a
-# higher worker count speeds it up meaningfully even on Streamlit Cloud's
-# limited-CPU free tier -- the bottleneck is network round-trips, not compute.
-MAX_WORKERS = 20
+# NOTE: tried bumping this to 20 for speed, but it backfired -- higher
+# concurrency tripped Upstox's rate limiter harder, causing MORE requests
+# to fail on the first pass (1281/2639 failed vs. ~948/2637 at MAX_WORKERS=8),
+# which then needed the slower retry path anyway. Back to a moderate value.
+MAX_WORKERS = 10
 MIN_BUCKETS_FOR_USABLE_BASELINE = 20  # below this, treat as "too sparse" (e.g. a recent listing)
 
 
 def _fetch_baseline(instrument_key, access_token):
-    """Same algorithm as your proven morning_prep_banknifty.py's build_rvol_baseline()."""
-    to_date = datetime.now().strftime("%Y-%m-%d")
-    from_date = (datetime.now() - timedelta(days=INTRADAY_LOOKBACK_DAYS + FETCH_BUFFER_DAYS)).strftime("%Y-%m-%d")
+    """
+    Same algorithm as your proven morning_prep_banknifty.py's
+    build_rvol_baseline(). Uses explicit IST -- Streamlit Cloud's servers
+    run in UTC, not IST, so plain datetime.now() silently returns the
+    wrong clock time there (correct on your local PC, wrong on Cloud).
+    """
+    to_date = datetime.now(IST).strftime("%Y-%m-%d")
+    from_date = (datetime.now(IST) - timedelta(days=INTRADAY_LOOKBACK_DAYS + FETCH_BUFFER_DAYS)).strftime("%Y-%m-%d")
 
     candles = download_v3_intraday_candles(instrument_key, to_date, from_date, access_token)
     if not candles:
         return {}
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
 
     by_date = {}
     for c in candles:
@@ -85,10 +94,18 @@ def rvol(cum_volume_today, baseline):
     Compares current cumulative volume to the baseline curve's value at
     the nearest earlier time bucket. Returns None if there's no usable
     baseline yet (e.g. a recently listed stock).
+
+    CRITICAL: must use IST here, not server local time. On Streamlit
+    Cloud (UTC servers), plain datetime.now() returns a clock reading
+    ~5.5 hours behind real IST -- e.g. at 14:43 IST it reads ~09:13.
+    That matched today's large, real cumulative volume against the
+    baseline's tiny 09:15 bucket (right at market open), producing
+    wildly inflated RVOL values like 50000x. This was live and wrong
+    on the deployed Cloud app.
     """
     if not baseline:
         return None
-    now_str = datetime.now().strftime("%H:%M")
+    now_str = datetime.now(IST).strftime("%H:%M")
     matched = None
     for b in sorted(baseline.keys()):
         if b <= now_str:
