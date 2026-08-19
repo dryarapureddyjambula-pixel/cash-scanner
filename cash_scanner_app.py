@@ -1,11 +1,11 @@
 """
 cash_scanner_app.py
 
-Standalone cash-market scanner -- tracks the ENTIRE NSE cash/equity
-market (~2000+ stocks), ranked by relative volume (RVOL) vs. a
-time-of-day-matched 10-day baseline, alongside VWAP. Same proven
-methodology as the futures scanner, but this app has no F&O dependency
-at all -- pure cash market.
+Standalone cash-market scanner -- tracks the Nifty 500 (the liquid,
+actively-traded subset of the full ~2639-stock NSE market), ranked by
+relative volume (RVOL) vs. a time-of-day-matched 10-day baseline,
+alongside VWAP. Same proven methodology as the futures scanner, but this
+app has no F&O dependency at all -- pure cash market.
 
 Run:
     streamlit run cash_scanner_app.py
@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-from cash_universe import load_cash_universe
+from nifty500_universe import load_nifty500_universe
 from cash_rvol_baseline import load_cash_baselines, rvol as compute_rvol
 from upstox_downloads import download_full_quotes, BATCH_SIZE
 
@@ -152,7 +152,7 @@ def get_default_token():
 # Streamlit UI
 # ---------------------------------------------------------------------------
 def main():
-    st.title("Cash Market Scanner — Full NSE Universe")
+    st.title("Cash Market Scanner — Nifty 500")
 
     with st.sidebar:
         st.header("Setup")
@@ -172,8 +172,8 @@ def main():
         st.warning("Enter your Upstox access token in the sidebar to start scanning.")
         st.stop()
 
-    cash_universe = load_cash_universe(force_refresh=refresh_universe)
-    st.caption(f"Tracking all {len(cash_universe)} NSE cash-market stocks.")
+    cash_universe = load_nifty500_universe(force_refresh=refresh_universe)
+    st.caption(f"Tracking {len(cash_universe)} Nifty 500 stocks.")
 
     # See fno_scanner_app.py's comments for why this dict is mutated in
     # place rather than reassigned: the background thread holds a
@@ -183,7 +183,7 @@ def main():
         st.session_state.baselines_built = False
 
     if not st.session_state.baselines_built or refresh_universe:
-        progress_bar = st.progress(0.0, text="Building RVOL baselines (last 10 trading days) — this covers ~2000 stocks, expect several minutes...")
+        progress_bar = st.progress(0.0, text="Building RVOL baselines (last 10 trading days) — ~500 stocks, should be faster than the full market...")
 
         def _progress(i, total, symbol):
             progress_bar.progress(i / total, text=f"Building RVOL baselines... {i}/{total} ({symbol})")
