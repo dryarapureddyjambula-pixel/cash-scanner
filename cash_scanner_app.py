@@ -18,6 +18,8 @@ Requires:
 import os
 import time
 import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
@@ -25,6 +27,7 @@ from cash_universe import load_cash_universe
 from cash_rvol_baseline import load_cash_baselines, rvol as compute_rvol
 from upstox_downloads import download_full_quotes, BATCH_SIZE
 
+IST = ZoneInfo("Asia/Kolkata")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 POLL_INTERVAL_SECONDS = 10
 
@@ -62,7 +65,7 @@ class ScannerState:
                 if top_symbol != self.current_leader:
                     self.current_leader = top_symbol
                     self.leader_log.append({
-                        "Time": time.strftime("%H:%M:%S", time.localtime(self.last_update)),
+                        "Time": datetime.fromtimestamp(self.last_update, tz=IST).strftime("%H:%M:%S"),
                         "Symbol": top_symbol,
                         "Vol Chg %": top_row["Vol Chg %"],
                         "LTP": top_row["LTP"],
@@ -220,7 +223,7 @@ def main():
         if error:
             st.error(f"Last poll error: {error}")
         elif last_update:
-            st.success(f"Last updated: {time.strftime('%H:%M:%S', time.localtime(last_update))} IST")
+            st.success(f"Last updated: {datetime.fromtimestamp(last_update, tz=IST).strftime('%H:%M:%S')} IST")
         else:
             st.info("Waiting for first poll...")
 
