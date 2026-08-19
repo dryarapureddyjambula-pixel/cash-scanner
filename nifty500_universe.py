@@ -1,254 +1,113 @@
 """
-cash_scanner_app.py
+nifty500_universe.py
 
-Standalone cash-market scanner -- tracks the Nifty 500 (the liquid,
-actively-traded subset of the full ~2639-stock NSE market), ranked by
-relative volume (RVOL) vs. a time-of-day-matched 10-day baseline,
-alongside VWAP. Same proven methodology as the futures scanner, but this
-app has no F&O dependency at all -- pure cash market.
+Fetches the official NSE Nifty 500 constituent list and filters
+cash_universe.py's full ~2639-stock universe down to just those ~500
+symbols. This cuts the RVOL baseline build time roughly 5x, and Nifty 500
+already covers the genuinely liquid, actively-traded names -- the long
+tail of thinly-traded stocks in the full market was contributing most of
+the slow build time anyway without adding much signal.
 
-Run:
-    streamlit run cash_scanner_app.py
+NSE's index-constituent CSV is refreshed only on periodic rebalances
+(semi-annual), so this is cached for a week rather than rebuilt daily
+like the RVOL baseline itself.
 
-Requires:
-    UPSTOX_ACCESS_TOKEN env var locally, or ACCESS_TOKEN in Streamlit
-    Cloud Secrets, or paste into the sidebar at runtime.
+Source: https://archives.nseindia.com/content/indices/ind_nifty500list.csv
+(Same NSE archive pattern your eod_delivery_analysis.py already uses --
+NSE blocks direct requests without a real session, so we visit the
+homepage first to get valid cookies before hitting the archive URL.)
 """
 
 import os
+import csv
+import io
+import json
 import time
-import threading
-from datetime import datetime
-from zoneinfo import ZoneInfo
-import pandas as pd
-import streamlit as st
 
-from nifty500_universe import load_nifty500_universe
-from cash_rvol_baseline import load_cash_baselines, rvol as compute_rvol
-from upstox_downloads import download_full_quotes, BATCH_SIZE
+import requests
 
-IST = ZoneInfo("Asia/Kolkata")
+from cash_universe import load_cash_universe
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-POLL_INTERVAL_SECONDS = 10
+CACHE_FILE = os.path.join(BASE_DIR, "nifty500_universe.json")
+CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60  # Nifty 500 only rebalances periodically -- weekly refresh is plenty
 
-st.set_page_config(page_title="Cash Market Scanner", layout="wide")
+NSE_HOMEPAGE = "https://www.nseindia.com"
+NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,application/csv,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+}
 
 
-# ---------------------------------------------------------------------------
-# Background polling worker
-# ---------------------------------------------------------------------------
-class ScannerState:
+def _fetch_nifty500_symbols():
     """
-    Thread-safe container for the latest scan results.
-    Plain dict + lock (not st.session_state) inside the background thread
-    avoids touching Streamlit state from a non-main thread.
+    Downloads the official Nifty 500 constituent CSV from NSE and returns
+    the set of trading symbols. NSE rejects direct requests without a
+    real browser-like session -- visiting the homepage first to pick up
+    valid cookies is required, same as your eod_delivery_analysis.py.
     """
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    session.get(NSE_HOMEPAGE, timeout=15)
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.df = pd.DataFrame()
-        self.last_update = None
-        self.last_error = None
-        self.running = False
-        self.leader_log = []
-        self.current_leader = None
+    resp = session.get(NIFTY500_CSV_URL, timeout=20)
+    resp.raise_for_status()
 
-    def set_result(self, df):
-        with self.lock:
-            self.df = df
-            self.last_update = time.time()
-            self.last_error = None
-
-            if not df.empty:
-                top_row = df.iloc[0]
-                top_symbol = top_row["Symbol"]
-                if top_symbol != self.current_leader:
-                    self.current_leader = top_symbol
-                    self.leader_log.append({
-                        "Time": datetime.fromtimestamp(self.last_update, tz=IST).strftime("%H:%M:%S"),
-                        "Symbol": top_symbol,
-                        "Vol Chg %": top_row["Vol Chg %"],
-                        "LTP": top_row["LTP"],
-                        "VWAP": top_row["VWAP"],
-                    })
-
-    def set_error(self, msg):
-        with self.lock:
-            self.last_error = msg
-
-    def get(self):
-        with self.lock:
-            return self.df.copy(), self.last_update, self.last_error, list(self.leader_log)
-
-
-def score_row(quote, baseline):
-    """Same scoring logic as the futures scanner -- pure volume% + VWAP."""
-    ltp = quote.get("last_price", 0) or 0
-    volume = quote.get("volume", 0) or 0
-    vwap = quote.get("average_price", 0) or 0
-
-    net_change = quote.get("net_change", 0) or 0
-    prev_close = ltp - net_change
-    pct_change = (net_change / prev_close * 100) if prev_close else 0
-
-    rvol_value = compute_rvol(volume, baseline)
-    vol_change_pct = (rvol_value - 1) * 100 if rvol_value is not None else None
-
-    vwap_side = "Above VWAP" if ltp > vwap else ("Below VWAP" if ltp < vwap else "At VWAP")
-
-    return {
-        "LTP": round(ltp, 2),
-        "% Chg": round(pct_change, 2),
-        "RVOL": round(rvol_value, 2) if rvol_value is not None else None,
-        "Vol Chg %": round(vol_change_pct, 2) if vol_change_pct is not None else None,
-        "VWAP": round(vwap, 2),
-        "vs VWAP": vwap_side,
-    }
-
-
-def poll_loop(state: ScannerState, cash_universe: dict, baselines: dict, access_token: str, stop_event: threading.Event):
-    state.running = True
-    while not stop_event.is_set():
-        try:
-            quotes = download_full_quotes(list(cash_universe.values()), access_token)
-
-            # Match by each quote's own "instrument_token" field, which
-            # uses our instrument_key format ("NSE_EQ|INE..."), NOT the
-            # response dict's own "EXCHANGE:TRADINGSYMBOL" keys.
-            quotes_by_token = {q.get("instrument_token"): q for q in quotes.values()}
-
-            rows = []
-            for symbol, instrument_key in cash_universe.items():
-                quote = quotes_by_token.get(instrument_key)
-                if quote is None:
-                    continue
-                display_symbol = quote.get("symbol", symbol)
-                row = {"Symbol": display_symbol}
-                row.update(score_row(quote, baselines.get(symbol, {})))
-                rows.append(row)
-
-            df = pd.DataFrame(rows).sort_values("Vol Chg %", ascending=False, na_position="last").reset_index(drop=True)
-            if not df.empty:
-                df.insert(0, "Sl No", range(1, len(df) + 1))
-            state.set_result(df)
-
-        except Exception as e:
-            state.set_error(str(e))
-
-        stop_event.wait(POLL_INTERVAL_SECONDS)
-    state.running = False
-
-
-def get_default_token():
-    try:
-        if "ACCESS_TOKEN" in st.secrets:
-            return st.secrets["ACCESS_TOKEN"]
-    except Exception:
-        pass
-    return os.environ.get("UPSTOX_ACCESS_TOKEN", "")
-
-
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
-def main():
-    st.title("Cash Market Scanner — Nifty 500")
-
-    with st.sidebar:
-        st.header("Setup")
-        default_token = get_default_token()
-        access_token = st.text_input(
-            "Upstox Access Token",
-            value=default_token,
-            type="password",
-            help="Set UPSTOX_ACCESS_TOKEN env var locally, or ACCESS_TOKEN in "
-                 "Streamlit Cloud Secrets, to avoid pasting this every run.",
-        )
-        access_token = access_token.strip() if access_token else access_token
-        refresh_universe = st.button("Refresh universe now")
-        st.caption(f"Polling every {POLL_INTERVAL_SECONDS}s · batches of {BATCH_SIZE}")
-
-    if not access_token:
-        st.warning("Enter your Upstox access token in the sidebar to start scanning.")
-        st.stop()
-
-    cash_universe = load_nifty500_universe(force_refresh=refresh_universe)
-    st.caption(f"Tracking {len(cash_universe)} Nifty 500 stocks.")
-
-    # See fno_scanner_app.py's comments for why this dict is mutated in
-    # place rather than reassigned: the background thread holds a
-    # reference to this exact object for its whole life.
-    if "cash_baselines" not in st.session_state:
-        st.session_state.cash_baselines = {}
-        st.session_state.baselines_built = False
-
-    if not st.session_state.baselines_built or refresh_universe:
-        progress_bar = st.progress(0.0, text="Building RVOL baselines (last 10 trading days) — ~500 stocks, should be faster than the full market...")
-
-        def _progress(i, total, symbol):
-            progress_bar.progress(i / total, text=f"Building RVOL baselines... {i}/{total} ({symbol})")
-
-        fresh_baselines, sample_error, error_count = load_cash_baselines(
-            cash_universe, access_token, force_refresh=refresh_universe, progress_callback=_progress
-        )
-        st.session_state.cash_baselines.clear()
-        st.session_state.cash_baselines.update(fresh_baselines)
-        st.session_state.baselines_built = True
-        progress_bar.empty()
-
-        if sample_error:
-            st.warning(
-                f"RVOL baseline: {error_count}/{len(cash_universe)} stocks failed to fetch. "
-                f"Sample error — {sample_error}"
-            )
-
-    baselines = st.session_state.cash_baselines
-
-    if "scanner_state" not in st.session_state:
-        st.session_state.scanner_state = ScannerState()
-        st.session_state.stop_event = threading.Event()
-        thread = threading.Thread(
-            target=poll_loop,
-            args=(st.session_state.scanner_state, cash_universe, baselines, access_token, st.session_state.stop_event),
-            daemon=True,
-        )
-        thread.start()
-        st.session_state.scanner_thread = thread
-
-    state: ScannerState = st.session_state.scanner_state
-    df, last_update, error, leader_log = state.get()
-
-    status_col, _ = st.columns([3, 1])
-    with status_col:
-        if error:
-            st.error(f"Last poll error: {error}")
-        elif last_update:
-            st.success(f"Last updated: {datetime.fromtimestamp(last_update, tz=IST).strftime('%H:%M:%S')} IST")
-        else:
-            st.info("Waiting for first poll...")
-
-    if not df.empty:
-        leader = df.iloc[0]
-        st.metric(
-            label="Current volume leader",
-            value=str(leader["Symbol"]),
-            delta=f"{leader['Vol Chg %']}% vs 10-day avg · {leader['vs VWAP']}",
+    if b"<html" in resp.content[:200].lower():
+        raise ValueError(
+            "NSE returned an HTML page instead of CSV -- likely bot detection "
+            "blocked the request. Try again in a moment."
         )
 
-        st.subheader("Ranked by Vol Chg % (highest first)")
-        st.dataframe(df, use_container_width=True, height=600)
+    reader = csv.DictReader(io.StringIO(resp.text))
+    symbols = set()
+    for row in reader:
+        symbol = (row.get("Symbol") or "").strip()
+        if symbol:
+            symbols.add(symbol)
+    return symbols
 
-        if leader_log:
-            st.subheader("Leadership timeline")
-            st.caption("Logged every time a new stock takes the #1 spot by Vol Chg %.")
-            log_df = pd.DataFrame(leader_log[::-1])
-            st.dataframe(log_df, use_container_width=True, height=250)
-    else:
-        st.info("No data yet — first poll can take a few seconds.")
 
-    time.sleep(2)
-    st.rerun()
+def refresh_nifty500_universe():
+    """Force a fresh fetch of the Nifty 500 list, filtered against the full cash universe."""
+    print(f"[nifty500_universe] Fetching Nifty 500 constituent list from NSE...")
+    nifty500_symbols = _fetch_nifty500_symbols()
+    print(f"[nifty500_universe] NSE returned {len(nifty500_symbols)} Nifty 500 symbols.")
+
+    full_universe = load_cash_universe()
+    filtered = {sym: key for sym, key in full_universe.items() if sym in nifty500_symbols}
+    print(f"[nifty500_universe] Matched {len(filtered)}/{len(nifty500_symbols)} against the "
+          f"instrument master (some Nifty 500 symbols may not resolve if recently renamed/relisted).")
+
+    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"generated_at": time.time(), "universe": filtered}, f, indent=2)
+    print(f"[nifty500_universe] Cached to {CACHE_FILE}")
+    return filtered
+
+
+def load_nifty500_universe(force_refresh=False):
+    """
+    Load the Nifty 500 universe, using the local cache if fresh enough.
+    Returns {trading_symbol: instrument_key}, ~500 entries.
+    """
+    if not force_refresh and os.path.exists(CACHE_FILE):
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            cached = json.load(f)
+        age = time.time() - cached.get("generated_at", 0)
+        if age < CACHE_MAX_AGE_SECONDS and cached.get("universe"):
+            return cached["universe"]
+        print("[nifty500_universe] Cache stale or empty, refreshing...")
+
+    return refresh_nifty500_universe()
 
 
 if __name__ == "__main__":
-    main()
+    universe = refresh_nifty500_universe()
+    print(f"\nSample (first 10): {list(universe.items())[:10]}")
